@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-chat",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Chat mode for DeepSeek Harness: a switch in the sidebar chrome row opens a conversation-only session with no directory picking, no coding tools, web search, and a configurable system prompt.",
   "main": "./index.js",

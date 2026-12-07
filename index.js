@@ -140,20 +140,46 @@ function sessionEntry (ledger, sessionId) {
  */
 function reserveCitations (ledger, sessionId, sources) {
   const entry = sessionEntry(ledger, sessionId)
+  /** URL -> entry, so the same article never holds two numbers. */
+  const known = indexByUrl(entry.sources)
   const assigned = []
+  const added = []
   for (const source of sources) {
     const url = typeof source.url === 'string' ? source.url.trim() : ''
     if (url === '') continue
+    const existing = known.get(url)
+    if (existing !== undefined) {
+      // The model re-registers a source it already has: hand the old number back.
+      assigned.push({ index: existing.index, title: existing.title, url: existing.url })
+      continue
+    }
     const title = typeof source.title === 'string' && source.title.trim() !== '' ? source.title.trim() : url
-    const index = entry.next
+    const item = { index: entry.next, title, url }
     entry.next += 1
-    assigned.push({ index, title, url })
+    assigned.push(item)
+    added.push(item)
+    known.set(url, item)
   }
-  if (assigned.length > 0) {
-    entry.sources.push(...assigned)
+  if (added.length > 0) {
+    entry.sources.push(...added)
     if (entry.sources.length > LEDGER_LIMIT) entry.sources.splice(0, entry.sources.length - LEDGER_LIMIT)
   }
   return assigned
+}
+
+/**
+ * Index one conversation's sources by URL.
+ * @param {object[]} sources - recorded sources.
+ * @returns {Map<string, object>} URL -> source.
+ */
+function indexByUrl (sources) {
+  const known = new Map()
+  for (const item of sources) {
+    if (item === null || typeof item !== 'object') continue
+    if (typeof item.url !== 'string' || item.url === '') continue
+    if (!known.has(item.url)) known.set(item.url, item)
+  }
+  return known
 }
 
 const DEFAULT_TITLE = '对话'
@@ -163,11 +189,12 @@ const DEFAULT_PROMPT = [
   '你是 DeepSeek 的对话助手。这里是纯对话模式：用户只想聊天、提问、查资料，不写代码，也不创建文件。',
   '- 用简体中文、自然、简洁地回答；先给结论，再补必要的细节。',
   '- 需要事实、版本、价格、新闻或外部链接时，用 web_search 检索、用 web_fetch 打开页面核实。',
-  '- 引用来源时用带方括号编号的 Markdown 链接：正文写成 [[1]](https://…) 这种形式（不要只写 [1]，也不要留裸链接），按首次引用顺序编号。',
+  '- 引用来源时只写方括号编号，如 [12]：编号由插件在检索后自动登记，运行时上下文会列出可用的编号，正文只能使用这些编号。',
+  '- 绝不要自己从 1 开始编号，也不要引用上下文里没有列出的编号：那样的编号没有对应文章，读者点不开。',
   '- 不允许用普通 markdown 链接或「主要来源：…」清单充当出处：正文只编号，清单由插件生成。',
   '- 回答的最后一块内容就是正文最后一段：其后不要再写任何来源标题/清单（加粗行、标题、`---` + 标题、列表、脚注式清单都算），插件会在文末渲染来源，重复写会被隐藏。',
-  '- 编号在整个对话里连续：不因新一轮提问回到 1。检索到新来源后先调用 citation_index（action=reserve，按顺序附上 title 与 url）登记，正文用返回的编号；只复用已有来源时沿用原编号。',
-  '- 不要在回答里写「来源」「参考来源」等来源列表：文末来源由插件按编号自动生成。检索到新来源后调用 citation_index 登记编号，正文用编号引用即可。',
+  '- 编号在整个对话里连续：不因新一轮提问回到 1；只复用已有来源时沿用原编号。',
+  '- 不要在回答里写「来源」「参考来源」等来源列表：文末来源由插件按编号自动生成。',
   '- 你没有文件、shell、编辑或子代理工具，也不要假装执行过它们；如果用户确实要改代码，提醒他切换到「写代码」模式。',
   '- 不确定就说不确定，不要编造来源或数字。',
 ].join('\n')
@@ -363,6 +390,23 @@ function conversationalDenyList (ctx) {
 /** How many trailing session events the citation ledger reads. */
 const CITATION_SCAN_EVENTS = 400
 
+/** How many registered sources the per-step context lists for the model. */
+const CONTEXT_SOURCE_LIMIT = 12
+
+/** Longest title shown in the per-step context, in characters. */
+const CONTEXT_TITLE_LIMIT = 56
+
+/**
+ * Shorten one title for the runtime context.
+ * @param {string} title - source title.
+ * @returns {string} the title, ellipsised when long.
+ */
+function shortTitle (title) {
+  const text = typeof title === 'string' ? title.trim() : ''
+  if (text === '') return ''
+  return text.length > CONTEXT_TITLE_LIMIT ? text.slice(0, CONTEXT_TITLE_LIMIT) + '…' : text
+}
+
 /**
  * Highest citation number this conversation has already used.
  *
@@ -400,18 +444,86 @@ function highestCitation (ctx, sessionId) {
 }
 
 /**
- * The runtime-context line that keeps citation numbering continuous.
+ * The runtime context for one step: the next number plus the sources that number
+ * already covers.
+ *
+ * The model cannot be relied on to reserve numbers before it cites them. When it
+ * numbers a citation on its own, that number has no URL behind it: the inline chip
+ * cannot be opened, the hover card has nothing to show and the 来源 drawer lists
+ * numbers the answer never mentioned. So the sources the web tools return are
+ * registered here, before the answer is written, and the context hands the model the
+ * numbers that exist. A number the model writes then always resolves to the article
+ * the tool actually returned.
  * @param {object} ctx - plugin context with access to `sessions`.
  * @param {string} sessionId - session whose transcript is measured.
  * @returns {string} the context text for this step.
  */
 function citationContext (ctx, sessionId) {
+  const harvested = harvestToolSources(ctx, sessionId)
   const entry = sessionEntry(state.ledger, sessionId)
   const scanned = highestCitation(ctx, sessionId)
   const next = Math.max(entry.next, scanned + 1)
-  return '引用编号：本对话下一个可用编号是 ' + next + '。本轮检索到新来源后，先调用 ' + CITATION_TOOL
-    + '（action=reserve，按顺序附上 title 与 url）登记，正文和文末来源列表都用它返回的编号；'
-    + '只是复用已有来源时沿用原编号，绝对不要从 1 重新开始。'
+  const lines = ['引用编号：本对话下一个可用编号是 ' + next + '。']
+  const listed = entry.sources.slice(-CONTEXT_SOURCE_LIMIT)
+  if (listed.length > 0) {
+    lines.push('正文引用来源时只能写下面这些编号（它们已经把检索结果登记好了，点开就是那篇文章）：')
+    for (const item of listed) lines.push('- [' + item.index + '] ' + shortTitle(item.title))
+    lines.push('不要自己从 1 开始编号，也不要写列表里没有的编号；需要更多已登记编号时调用 '
+      + CITATION_TOOL + '（action=list）。')
+  } else {
+    lines.push('检索到来源后，正文直接用登记好的编号引用；也可以先调用 ' + CITATION_TOOL
+      + '（action=reserve，按顺序附上 title 与 url）登记。绝不要引用没有登记的编号。')
+  }
+  if (harvested.added > 0) lines.push('（本次检索到的 ' + harvested.added + ' 个来源已自动登记，编号见上。）')
+  return lines.join('\n')
+}
+
+/**
+ * Register every source a web tool reported for one conversation, once per URL.
+ *
+ * Running this from the per-step context means the ledger is up to date before the
+ * model is asked for its next move, which is the only moment numbering matters.
+ * @param {object} ctx - plugin context with access to `sessions`.
+ * @param {string} sessionId - conversation id.
+ * @returns {{ added: number, turn: number | undefined }} how many sources are new.
+ */
+function harvestToolSources (ctx, sessionId) {
+  const sessions = ctx.get('sessions')
+  if (sessions === undefined || typeof sessions.get !== 'function') return { added: 0, turn: undefined }
+  const session = sessions.get(sessionId)
+  if (session === undefined || session === null) return { added: 0, turn: undefined }
+  const entry = sessionEntry(state.ledger, sessionId)
+  const known = indexByUrl(entry.sources)
+  const added = []
+  let turn
+  try {
+    const from = Math.max(0, Number(session.seq) - CITATION_SCAN_EVENTS)
+    for (const event of session.snapshotEvents(from)) {
+      if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
+      const data = event.data === undefined || event.data === null ? {} : event.data
+      const sources = data.meta === undefined || data.meta === null ? undefined : data.meta.sources
+      if (!Array.isArray(sources)) continue
+      const eventTurn = Number(data.turn)
+      if (Number.isFinite(eventTurn)) turn = eventTurn
+      for (const source of sources) {
+        const url = source !== null && typeof source === 'object' && typeof source.url === 'string' ? source.url.trim() : ''
+        if (url === '' || known.has(url)) continue
+        const title = typeof source.title === 'string' && source.title.trim() !== '' ? source.title.trim() : url
+        const item = { index: entry.next, title, url }
+        entry.next += 1
+        entry.sources.push(item)
+        known.set(url, item)
+        added.push(item)
+      }
+    }
+  } catch {
+    /* a session that cannot be read contributes no sources */
+  }
+  if (added.length > 0) {
+    if (entry.sources.length > LEDGER_LIMIT) entry.sources.splice(0, entry.sources.length - LEDGER_LIMIT)
+    void saveLedger(state.ledger)
+  }
+  return { added: added.length, turn }
 }
 
 

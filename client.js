@@ -89,6 +89,7 @@ window.__ModuleLoader__.load({
     function indexSources (window) {
       const entries = window?.entries ?? []
       let changed = false
+      let ended = false
       for (const entry of entries) {
         const event = entry?.event
         if (event?.type === 'turn/start') {
@@ -97,10 +98,11 @@ window.__ModuleLoader__.load({
           continue
         }
         if (event?.type === 'turn/end') {
-          const ended = Number(event.data?.turn)
-          if (Number.isFinite(ended)) {
-            if (!startedTurns.includes(ended)) startedTurns.push(ended)
-            finishedTurns.add(ended)
+          const finished = Number(event.data?.turn)
+          if (Number.isFinite(finished)) {
+            if (!startedTurns.includes(finished)) startedTurns.push(finished)
+            if (!finishedTurns.has(finished)) ended = true
+            finishedTurns.add(finished)
           }
           continue
         }
@@ -131,6 +133,12 @@ window.__ModuleLoader__.load({
         }
       }
       if (changed) citationHover.publish(citationHover.value)
+      if (ended) {
+        // A turn that just finished may have registered numbers after the last fetch;
+        // expiring the throttle here is what makes a fresh answer list its sources
+        // instead of keeping the pre-answer snapshot.
+        ledgerCache.at = 0
+      }
     }
 
     /**
@@ -1031,6 +1039,7 @@ window.__ModuleLoader__.load({
       if (typeof document === 'undefined') return
       for (const anchor of document.querySelectorAll('a[href]')) {
         if (anchor.classList.contains('dpc-cite')) continue
+        if (anchor.closest(THOUGHT_BODY) !== null) continue
         const text = (anchor.textContent || '').trim()
         // Both shapes occur in the host's markdown: a link labelled `[12]`, and a
         // link whose label is just `12` (rendered as a superscript reference).
@@ -1052,6 +1061,23 @@ window.__ModuleLoader__.load({
 
     /** Elements whose text must never be turned into a citation chip. */
     const CITE_SKIP = 'a,code,pre,script,style,textarea,input,button,kbd,samp'
+    /**
+     * Host markers for a markdown body that is still streaming. Rewriting its
+     * React-owned text nodes desynchronizes reconciliation: the host keeps
+     * updating the detached nodes invisibly (the rest of the answer never
+     * paints), and the next structural re-render crashes on removeChild /
+     * insertBefore, leaving half a citation behind. The rewrite passes wait
+     * until the body settles; the host's final re-render re-triggers the
+     * observer, so nothing is lost. Never permanent-skip these nodes: the same
+     * text node becomes eligible once the marker is gone.
+     */
+    const STREAMING_BODY = '[data-streaming], [data-variant="think"][data-state="running"]'
+    /**
+     * The model's own reasoning. Citation numbering is discussed there ("next available
+     * number is 6"), so stamping it turns prose about numbers into grey dead badges;
+     * the thought block is not part of the answer and never owns a citation.
+     */
+    const THOUGHT_BODY = '[data-variant="think"]'
     /** Text nodes that sit in a skip element and can be ignored from now on. */
     const bareSkip = new WeakSet()
 
@@ -1243,6 +1269,10 @@ window.__ModuleLoader__.load({
         const parent = current.parentElement
         if (parent === null) { bareSkip.add(current); continue }
         if (parent.closest(CITE_SKIP) !== null) { bareSkip.add(current); continue }
+        // A streaming body is still owned by the host's incremental renderer.
+        if (parent.closest(STREAMING_BODY) !== null) continue
+        // The thinking block talks about numbering; it is not the answer.
+        if (parent.closest(THOUGHT_BODY) !== null) continue
         const pattern = /\[(\d{1,3})\]/g
         if (!pattern.test(value)) continue
         pattern.lastIndex = 0
@@ -1298,6 +1328,7 @@ window.__ModuleLoader__.load({
         const block = element === undefined ? null : element.closest('li,p')
         if (block === null || block === undefined) continue
         if (block.closest('.dpc-mode') !== null) continue
+        if (block.closest(STREAMING_BODY) !== null) continue
         const list = byBlock.get(block)
         if (list === undefined) byBlock.set(block, [entry])
         else list.push(entry)
@@ -1440,6 +1471,7 @@ window.__ModuleLoader__.load({
       '.dpc-src-item-title{font-size:13px;line-height:19px;color:var(--dsw-alias-label-primary,inherit);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}',
       '.dpc-src-item-host{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,#8a8f98);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.dpc-src-empty{padding:18px 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8a8f98)}',
+      '.dpc-src-retry{border:0;background:transparent;padding:0;font:inherit;font-size:12px;line-height:18px;color:var(--dsw-alias-label-link,#7aa7e0);cursor:pointer;text-decoration:underline}',
       '.dpc-src-fav{width:14px;height:14px;border-radius:3px;object-fit:contain;flex:none}',
       '.dpc-src-globe{width:14px;height:14px;flex:none;color:var(--dsw-alias-label-link,#7aa7e0)}',
     ].join('\n')
@@ -1534,30 +1566,49 @@ window.__ModuleLoader__.load({
         }, [open, sessionId])
         if (!open) return null
         const sources = panelSources()
+        // `idle`/`loading` means the ledger has not answered yet: say so instead of
+        // claiming the answer has no sources, which is what made the drawer look broken
+        // right after an answer finished.
+        const loading = sources.length === 0 && (ledgerCache.state === 'idle' || ledgerCache.state === 'loading')
+        const failed = sources.length === 0 && ledgerCache.state === 'error'
+        let body
+        if (loading) {
+          body = h('div', { className: 'dpc-src-empty' }, '正在读取这次回答的来源…')
+        } else if (failed) {
+          body = h('div', { className: 'dpc-src-empty' },
+            '来源读取失败。',
+            ' ',
+            h('button', {
+              type: 'button',
+              className: 'dpc-src-retry',
+              onClick: () => { if (sessionId !== undefined) refreshLedger(sessionId, true) },
+            }, '重试'))
+        } else if (sources.length === 0) {
+          body = h('div', { className: 'dpc-src-empty' }, '这次回答还没有引用任何来源。')
+        } else {
+          body = sources.map(item => h('a', {
+            key: item.index + ':' + item.url,
+            className: 'dpc-src-item',
+            href: item.url,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          },
+          h('span', { className: 'dpc-src-item-index' }, String(item.index) + '.'),
+          h('span', { className: 'dpc-src-item-body' },
+            h('span', { className: 'dpc-src-item-head' },
+              h(SourceFavicon, { url: item.url }),
+              h('span', { className: 'dpc-src-item-title' }, item.title === '' ? item.url : item.title)),
+            h('span', { className: 'dpc-src-item-host' }, hostOf(item.url)))))
+        }
         return h('div', { className: 'dpc-src-layer' },
           h('style', null, SOURCES_CSS),
           h('div', { className: 'dpc-src-backdrop', onClick: () => sourcesPanel.set(false) }),
           h('aside', { className: 'dpc-src-drawer', role: 'dialog', 'aria-label': '引用来源' },
             h('div', { className: 'dpc-src-head' },
               h('span', { className: 'dpc-src-head-title' }, '来源'),
-              h('span', { className: 'dpc-src-head-count' }, sources.length + ' 条'),
+              h('span', { className: 'dpc-src-head-count' }, loading ? '读取中' : sources.length + ' 条'),
               h('button', { type: 'button', className: 'dpc-src-close', title: '关闭', onClick: () => sourcesPanel.set(false) }, '✕')),
-            h('div', { className: 'dpc-src-body' },
-              sources.length === 0
-                ? h('div', { className: 'dpc-src-empty' }, '这次回答还没有引用任何来源。')
-                : sources.map(item => h('a', {
-                  key: item.index + ':' + item.url,
-                  className: 'dpc-src-item',
-                  href: item.url,
-                  target: '_blank',
-                  rel: 'noopener noreferrer',
-                },
-                h('span', { className: 'dpc-src-item-index' }, String(item.index) + '.'),
-                h('span', { className: 'dpc-src-item-body' },
-                  h('span', { className: 'dpc-src-item-head' },
-                    h(SourceFavicon, { url: item.url }),
-                    h('span', { className: 'dpc-src-item-title' }, item.title === '' ? item.url : item.title)),
-                  h('span', { className: 'dpc-src-item-host' }, hostOf(item.url))))))))
+            h('div', { className: 'dpc-src-body' }, body)))
       }
     }
 
@@ -1619,7 +1670,13 @@ window.__ModuleLoader__.load({
     const SOURCE_HEADING = /^(参\s*考\s*来\s*源|来\s*源|引\s*用\s*来\s*源|参\s*考\s*资\s*料|sources?|references?)$/i
 
     /** Ledger of the displayed conversation, fetched from the Host half. */
-    const ledgerCache = { sessionId: undefined, sources: [], at: 0 }
+    const ledgerCache = {
+      sessionId: undefined,
+      sources: [],
+      at: 0,
+      /** 'idle' before the first fetch, then 'loading' | 'ready' | 'error'. */
+      state: 'idle',
+    }
 
     /**
      * Numbers the transcript resolved on its own (search results, when the model never
@@ -1647,8 +1704,31 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The sources to show for the displayed conversation: the ledger first, then whatever
-     * the transcript resolved, in citation order.
+     * The numbers the rendered transcript actually cites, ascending.
+     *
+     * The drawer is the answer's bibliography, not the ledger's contents: numbering every
+     * search result would list sources the answer never mentioned. When the transcript is
+     * not rendered yet (nothing to read) the callers fall back to the ledger.
+     * @returns {number[]} cited numbers.
+     */
+    function citedNumbers () {
+      const seen = new Set()
+      if (typeof document === 'undefined') return []
+      // Only the transcript's own answers count: a `[3]` a user typed in a question (or
+      // one the sidebar shows in a title) is not a citation and must not add a row.
+      const scope = document.querySelectorAll('[data-chat-node-key] .dpc-cite')
+      const chips = scope.length > 0 ? scope : document.querySelectorAll('.dpc-cite')
+      for (const chip of chips) {
+        if (chip.closest(THOUGHT_BODY) !== null) continue
+        const value = Number(chip.dataset === undefined ? Number.NaN : chip.dataset.dpcCite)
+        if (Number.isFinite(value) && value > 0) seen.add(value)
+      }
+      return [...seen].sort((left, right) => left - right)
+    }
+
+    /**
+     * The sources to show for the displayed conversation: every number the answer cites,
+     * resolved against the ledger first and the transcript's own resolution second.
      * @returns {{ index: number, title: string, url: string }[]} one entry per number.
      */
     function panelSources () {
@@ -1659,12 +1739,20 @@ window.__ModuleLoader__.load({
       for (const [index, item] of resolvedSources) {
         if (!merged.has(index)) merged.set(index, item)
       }
-      return [...merged.values()].sort((left, right) => left.index - right.index)
+      const cited = citedNumbers()
+      if (cited.length === 0) return [...merged.values()].sort((left, right) => left.index - right.index)
+      const listed = []
+      for (const index of cited) {
+        const hit = merged.get(index)
+        if (hit !== undefined) listed.push(hit)
+      }
+      return listed
     }
 
     /**
      * Refresh the ledger for one conversation, at most every two seconds.
      * @param {string} sessionId - the displayed conversation.
+     * @param {boolean} [force] - bypass the throttle.
      */
     function refreshLedger (sessionId, force) {
       const now = Date.now()
@@ -1673,20 +1761,33 @@ window.__ModuleLoader__.load({
         ledgerCache.sessionId = sessionId
         ledgerCache.sources = []
         ledgerCache.at = 0
+        ledgerCache.state = 'idle'
         resolvedSources.clear()
       }
       if (force !== true && now - ledgerCache.at < 2000) return
       ledgerCache.at = now
-      ledgerCache.at = now
+      ledgerCache.state = 'loading'
+      sourcesRevision.bump()
       void fetch(CITATIONS_ROUTE + '?session=' + encodeURIComponent(sessionId), { headers: { accept: 'application/json' } })
         .then(response => (response.ok ? response.json() : undefined))
         .then(payload => {
-          if (payload === undefined || payload === null || payload.ok !== true) return
           if (ledgerCache.sessionId !== sessionId) return
+          if (payload === undefined || payload === null || payload.ok !== true) {
+            ledgerCache.state = 'error'
+            sourcesRevision.bump()
+            return
+          }
           ledgerCache.sources = Array.isArray(payload.sources) ? payload.sources : []
           ledgerCache.at = Date.now()
+          ledgerCache.state = 'ready'
+          // Draw the chips first, then let the drawer/listeners read the new list.
           applySourceSections()
-        }, () => {})
+          sourcesRevision.bump()
+        }, () => {
+          if (ledgerCache.sessionId !== sessionId) return
+          ledgerCache.state = 'error'
+          sourcesRevision.bump()
+        })
     }
 
     /**
@@ -1805,8 +1906,48 @@ window.__ModuleLoader__.load({
           hideSourceSection(body)
         }
       }
+      linkEveryChip(ledger)
       const after = panelSources().map(item => item.index + ':' + item.url).join('|')
       if (after !== before) sourcesRevision.bump()
+    }
+
+    /**
+     * Point every rendered chip at its ledger source.
+     *
+     * The transcript is not the only place an answer is drawn: the step summary repeats
+     * its text, and a chip there must open the same article as the body (they used to
+     * stay grey and dead). Resolving by number against the ledger is idempotent, so a
+     * re-render simply re-links the new nodes.
+     * @param {Array<{ index: number, title: string, url: string }>} ledger - known sources.
+     */
+    function linkEveryChip (ledger) {
+      if (typeof document === 'undefined') return
+      const byNumber = new Map()
+      for (const item of ledger) {
+        if (item !== undefined && typeof item.index === 'number' && typeof item.url === 'string') byNumber.set(item.index, item)
+      }
+      if (byNumber.size === 0) return
+      for (const chip of document.querySelectorAll('.dpc-cite')) {
+        if (chip.closest(THOUGHT_BODY) !== null) continue
+        const value = Number(chip.dataset === undefined ? Number.NaN : chip.dataset.dpcCite)
+        if (!Number.isFinite(value) || value <= 0) continue
+        const target = byNumber.get(value)
+        if (target === undefined) continue
+        if (chip.getAttribute('href') !== target.url) {
+          chip.setAttribute('href', target.url)
+          chip.setAttribute('target', '_blank')
+          chip.setAttribute('rel', 'noopener noreferrer')
+          chip.dataset.dpcUrl = target.url
+          chip.removeAttribute('data-dpc-bare')
+          chip.removeAttribute('data-dpc-pinned')
+          chip.removeAttribute('data-dpc-shown')
+          pinChip(chip, false, String(value))
+        }
+        if (typeof target.title === 'string' && target.title !== '' && chip.dataset.dpcTitle !== target.title) {
+          chip.dataset.dpcTitle = target.title
+        }
+        resolvedSources.set(value, { index: value, title: target.title === '' ? target.url : target.title, url: target.url })
+      }
     }
 
     /**
@@ -1879,6 +2020,7 @@ window.__ModuleLoader__.load({
       for (const block of document.querySelectorAll('p,li,blockquote,div')) {
         if (block.hasAttribute('data-dpc-source-run')) continue
         if (block.closest('.dpc-mode') !== null) continue
+        if (block.closest(STREAMING_BODY) !== null) continue
         const text = (block.textContent || '').trim()
         // `[10] title` and `10. title` both start a source run; plain prose numbers
         // ("2026 年…") do not, because the bracket or the punctuation is required.
@@ -2016,18 +2158,28 @@ window.__ModuleLoader__.load({
             if (timer !== 0) window.clearTimeout(timer)
             timer = window.setTimeout(() => {
               timer = 0
+              // Every pass is isolated: a transcript shape one of them cannot handle
+              // must not stop the rest, or a single throw leaves the answer without
+              // chips, the 来源 button without a count and the drawer empty for good.
               // Normalise first: the bare pass replaces the `[n]` markers with chips,
               // after which the run can no longer be recognised.
-              normalizeSourceRuns()
-              const listed = sourceEntries()
-              formatSourceEntries(listed)
-              const entries = sourceEntries()
-              stampCitations(entries)
-              stampBareCitations(entries)
-              syncSourcesButton()
-              const current = modeStore.probe
-              if (current !== undefined && current.sessionId !== undefined) refreshLedger(current.sessionId)
-              applySourceSections()
+              try {
+                normalizeSourceRuns()
+                const listed = sourceEntries()
+                formatSourceEntries(listed)
+                const entries = sourceEntries()
+                stampCitations(entries)
+                stampBareCitations(entries)
+              } catch (error) {
+                /* one malformed block must not stop the pass */
+              }
+              try { syncSourcesButton() } catch (error) { /* keep the listener alive */ }
+              try {
+                const current = modeStore.probe
+                if (current !== undefined && current.sessionId !== undefined) refreshLedger(current.sessionId)
+              } catch (error) { /* the ledger is best effort */ }
+              try { applySourceSections() } catch (error) { /* the chips keep their links */ }
+              try { linkEveryChip(ledgerCache.sources) } catch (error) { /* the ledger may be empty */ }
             }, 400)
             if (frame !== 0) return
             frame = requestAnimationFrame(() => {

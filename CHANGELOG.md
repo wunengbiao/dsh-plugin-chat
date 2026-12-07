@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1 — 2026-12-07
+
+- The 来源 drawer lists what the answer cites, not everything the ledger registered: the tab count and the panel now come from the numbers rendered in the transcript, so a citation and a row always match.
+- Citation numbers are registered by the Host as soon as a web tool returns a source (`tool/result` → `meta.sources`), one number per URL. An answer that cites a search result can no longer point at a number the ledger never received — the case that left `[4]` grey, unclickable and missing from the drawer.
+- The per-step runtime context now lists the registered numbers (`- [12] title`) and tells the model to cite only those, so numbering no longer depends on the model remembering to call `citation_index` first.
+- `citation_index` re-registering an existing URL reuses its original number instead of minting a second one for the same article.
+- Opening the 来源 drawer no longer claims "这次回答还没有引用任何来源" while the ledger request is still in flight: it shows 读取中, and a failed request offers 重试.
+- A finished turn expires the ledger fetch throttle, so a fresh answer's sources appear without another DOM change or a reload.
+- Every pass of the citation pipeline is isolated: one malformed block can no longer abort the rest and leave the answer without chips, the button without a count and the drawer empty.
+- Chips are linked in every rendering of an answer (the step summary repeats the text), and the model's own thinking block is excluded — it discusses numbering and used to sprout grey dead badges.
+- Chips stay linked while a body streams: the bare-citation rewrite waits for the body to settle, which also removes the `removeChild` crash a streaming re-render could hit.
 ## 0.1.0 — 2026-11-25
 
 First release.
